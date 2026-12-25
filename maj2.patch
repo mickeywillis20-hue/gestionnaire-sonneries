@@ -1,0 +1,296 @@
+--- a/gestionnaire_sonneries.py
++++ b/gestionnaire_sonneries.py
+@@ -1072,12 +1216,13 @@
+         ligne_choix(2, f"Notifs inconnues silencieuses   {etat(regles.get('notifications_inconnues_silencieuses', True))}")
+         ligne_choix(3, f"Couper toutes les notifications {etat(regles.get('bloquer_toutes_notifications', False))}")
+         ligne_choix(4, f"Plage silencieuse ({cfg_nuit['debut']} → {cfg_nuit['fin']}, sauf Super-VIP)   {etat(cfg_nuit['actif'])}")
+-        ligne_choix(5, "Retour au menu principal")
++        ligne_choix(5, "Régler les heures de la plage silencieuse", "ex : 22:00-07:00")
++        ligne_choix(6, "Retour au menu principal")
+         print(couleur("\n  (choisis 1 à 4 pour activer / désactiver)", GRIS))
+         print(couleur("  Test : python script.py notif 0612345678", GRIS))
+         print()
+ 
+-        choix = input(invite("Choix (1-5) : ")).strip()
++        choix = input(invite("Choix (1-6) : ")).strip()
+ 
+         if choix == "1":
+             regles["inconnus_silencieux"] = not regles.get("inconnus_silencieux", True)
+@@ -1095,11 +1240,18 @@
+             sauvegarder_config(data)
+             ok(f"Bloquer toutes les notifications : {regles['bloquer_toutes_notifications']}")
+         elif choix == "4":
+-            cfg_nuit["actif"] = not cfg_nuit["actif"]
+-            data["plage_silencieuse"] = cfg_nuit
+-            sauvegarder_config(data)
+-            ok(f"Plage silencieuse : {cfg_nuit['actif']}")
++            regler_plage_silencieuse(not cfg_nuit["actif"])
+         elif choix == "5":
++            saisie = input(invite("Plage (ex : 22:00-07:00) : ")).strip()
++            horaires = analyser_plage(saisie)
++            if horaires:
++                cfg_nuit["debut"], cfg_nuit["fin"] = horaires
++                data["plage_silencieuse"] = cfg_nuit
++                sauvegarder_config(data)
++                ok(f"Plage silencieuse : {cfg_nuit['debut']} → {cfg_nuit['fin']}")
++            else:
++                erreur("Format invalide (exemple : 22:00-07:00).")
++        elif choix == "6":
+             break
+         else:
+             erreur("Choix invalide.")
+@@ -1253,6 +1405,28 @@
+         else:
+             erreur("Choix invalide.")
+ 
++def exporter_journal_texte():
++    """Écrit le journal des appels dans un fichier texte lisible"""
++    entrees = lire_journal()
++    cible = os.path.join(os.path.dirname(CONFIG_FILE), f"journal_sonneries_{datetime.now():%Y%m%d_%H%M}.txt")
++    try:
++        with open(cible, "w", encoding="utf-8") as f:
++            f.write(f"Journal des appels - {date_en_francais(datetime.now())}\n\n")
++            if not entrees:
++                f.write("Aucun appel enregistré.\n")
++            for e in reversed(entrees):
++                quand = str(e.get("date", "")).replace("T", " ")[:16]
++                nom = e.get("nom") or e.get("numero") or "Inconnu"
++                num = e.get("numero") or ""
++                mode = e.get("mode") or "inconnu"
++                decision = e.get("decision") or "?"
++                raison = e.get("raison") or ""
++                sms = " + SMS auto" if e.get("sms") else ""
++                f.write(f"{quand} | {nom} ({num}) | {mode} | {decision} ({raison}){sms}\n")
++        ok(f"Journal exporté : {os.path.basename(cible)}")
++    except Exception as e:
++        erreur(f"Export impossible : {e}")
++
+ def sous_menu_journal():
+     while True:
+         entrees = lire_journal()
+@@ -1273,15 +1447,26 @@
+             categorie = badge_mode(e["mode"]) if e.get("mode") else couleur("inconnu", GRIS)
+             sms = " ✉" if e.get("sms") else ""
+             print(f"  {couleur(quand, GRIS)} {icone} {nom[:16]:<16} {categorie}{sms}")
++        section("DERNIERS CHANGEMENTS DE PROFIL")
++        hist = lire_historique_profils()[-10:]
++        if not hist:
++            print(couleur("  Aucun changement enregistré.", GRIS))
++        for h in reversed(hist):
++            quand_h = str(h.get("date", "")).replace("T", " ")[5:16]
++            ancien_h = f"{h.get('ancien')} → " if h.get("ancien") else ""
++            print(f"  {couleur(quand_h, GRIS)} {ancien_h}{couleur(h.get('profil', '?'), GRAS)} {couleur('(' + str(h.get('source', '')) + ')', GRIS)}")
+         section("ACTIONS")
+         ligne_choix(1, "Vider le journal")
+-        ligne_choix(2, "Retour")
++        ligne_choix(2, "Exporter le journal en texte", "fichier lisible dans le dossier de la config")
++        ligne_choix(3, "Retour")
+         print()
+-        choix = input(invite("Choix (1-2) : ")).strip()
++        choix = input(invite("Choix (1-3) : ")).strip()
+         if choix == "1":
+             ecrire_journal([])
+             ok("Journal vidé.")
+         elif choix == "2":
++            exporter_journal_texte()
++        elif choix == "3":
+             break
+         else:
+             erreur("Choix invalide.")
+@@ -1587,6 +1772,8 @@
+     raccourcis["Minuteur 1h"] = f'{base} minuteur 60\ntermux-toast "Minuteur 1h lancé"'
+     raccourcis["Minuteur 2h"] = f'{base} minuteur 120\ntermux-toast "Minuteur 2h lancé"'
+     raccourcis["Fin du minuteur"] = f'{base} minuteur-stop\ntermux-toast "Minuteur arrêté"'
++    raccourcis["Plage silencieuse ON"] = f'{base} nuit on\ntermux-toast "Plage silencieuse activée"'
++    raccourcis["Plage silencieuse OFF"] = f'{base} nuit off\ntermux-toast "Plage silencieuse coupée"'
+     for nom, commande in raccourcis.items():
+         chemin = os.path.join(dossier, nom.replace(" ", "_") + ".sh")
+         with open(chemin, "w", encoding="utf-8") as f:
+@@ -1600,13 +1787,16 @@
+         nouvel_ecran()
+         titre("📲 RACCOURCIS & NOTIFICATION")
+         print(f"  Notification permanente   {etat(data.get('notification_permanente', False))}")
++        print(f"  Serveur web               {etat(data.get('serveur_web', True))}")
+         section("ACTIONS")
+-        ligne_choix(1, "Créer les raccourcis pour l'écran d'accueil", "Widget Termux:Widget, 1 appui = 1 profil")
++        ligne_choix(1, "Créer les raccourcis pour l'écran d'accueil", "Widget Termux:Widget, 1 appui = 1 profil ou Nuit")
+         ligne_choix(2, "Activer / désactiver la notification permanente", "Boutons de changement de profil dans le volet")
+-        ligne_choix(3, "Aide : tableau de bord web", "Page dans le navigateur du téléphone")
+-        ligne_choix(4, "Retour")
++        ligne_choix(3, "Installer le démarrage automatique", "Termux:Boot : veilleur et serveur web au démarrage")
++        ligne_choix(4, "Aide : brancher les vrais appels", "Tasker ou MacroDroid appelle le script à chaque appel")
++        ligne_choix(5, "Aide : tableau de bord web", "Page dans le navigateur du téléphone")
++        ligne_choix(6, "Retour")
+         print()
+-        choix = input(invite("Choix (1-4) : ")).strip()
++        choix = input(invite("Choix (1-6) : ")).strip()
+         if choix == "1":
+             dossier, noms = creer_raccourcis()
+             ok(f"{len(noms)} raccourcis créés dans {dossier}")
+@@ -1623,13 +1813,31 @@
+                 retirer_notification()
+                 ok("Notification retirée.")
+         elif choix == "3":
++            chemin_boot = creer_script_demarrage()
++            ok(f"Démarrage automatique installé : {chemin_boot}")
++            print(couleur("  Ensuite : installe Termux:Boot (F-Droid) et ouvre l'appli une fois.", GRIS))
++            print(couleur("  Puis coupe l'optimisation batterie pour Termux.", GRIS))
++            input(invite("Entrée pour continuer "))
++        elif choix == "4":
++            section("BRANCHER LES VRAIS APPELS")
++            print("  Le script ne voit pas les appels tout seul. Une appli d'automatisation l'appelle :")
++            print(couleur("  1. Installe Tasker + Termux:Tasker (ou MacroDroid avec un plugin Termux).", GRAS))
++            print(couleur("  2. Déclencheur : Appel entrant.", GRAS))
++            print(couleur("  3. Action : lancer cette commande Termux :", GRAS))
++            print(couleur(f"     {shlex.quote(sys.executable)} {shlex.quote(chemin_script())} appel [numero]", GRAS + CYAN))
++            print(couleur("     Remplace [numero] par la variable du numéro de l'appelant.", GRIS))
++            print(couleur("  Pour les notifications (SMS, messages) :", GRAS))
++            print(couleur(f"     {shlex.quote(sys.executable)} {shlex.quote(chemin_script())} notif [expediteur]", GRAS + CYAN))
++            print(couleur("  Autorise Termux à être lancé en arrière-plan (batterie).", GRIS))
++            input(invite("Entrée pour continuer "))
++        elif choix == "5":
+             section("TABLEAU DE BORD WEB")
+-            print("  Le menu ouvert le sert déjà. Pour le garder actif menu fermé :")
++            print("  Le menu ouvert le sert (si le serveur web est activé). Pour le garder actif menu fermé :")
+             print(couleur(f"     termux-wake-lock && python {chemin_script()} serveur &", GRAS))
+             print("  Puis ouvre dans le navigateur :")
+             print(couleur("     http://127.0.0.1:8080 (ou 8081 si le port est pris)", GRAS + CYAN))
+             input(invite("Entrée pour continuer "))
+-        elif choix == "4":
++        elif choix == "6":
+             break
+         else:
+             erreur("Choix invalide.")
+@@ -1691,6 +1899,7 @@
+         ("🏷️ Groupes de contacts", "Famille, Boulot, Amis…", sous_menu_groupes),
+         ("🎨 Thèmes & animation", "Couleurs de l'appli", sous_menu_theme),
+         ("📲 Raccourcis & notification", "Widget écran d'accueil, volet Android", sous_menu_raccourcis),
++        ("🌐 Serveur web", "Tableau de bord : activer, couper, port", sous_menu_serveur),
+         ("💾 Export / import", "Sauvegarde et changement de téléphone", sous_menu_export),
+     ]
+     while True:
+@@ -1795,7 +2004,7 @@
+             if nouveau_profil not in PROFILS:
+                 self._repondre(400, "Profil inconnu")
+                 return
+-            definir_profil(nouveau_profil, verbeux=False)
++            definir_profil(nouveau_profil, verbeux=False, source="web")
+             print(f"\n[🌐 API] Profil basculé à distance vers : {nouveau_profil}")
+             if params.get("retour"):
+                 self._retour()
+@@ -1834,13 +2043,70 @@
+         print(f"Impossible de démarrer le serveur (ports {PORT_DEFAUT} et {PORT_SECOURS}) : {derniere_erreur}")
+     return None, None
+ 
++_SERVEUR_HTTPD = None
++
+ def lancer_serveur_web():
+     """Lance le serveur HTTP en arrière-plan (thread)"""
++    global _SERVEUR_HTTPD
+     httpd, port = demarrer_serveur(verbeux=False)
+     if httpd:
++        _SERVEUR_HTTPD = httpd
+         if port != PORT_DEFAUT:
+             info(f"Port {PORT_DEFAUT} occupé : tableau de bord sur http://127.0.0.1:{port}")
+-        httpd.serve_forever()
++        try:
++            httpd.serve_forever()
++        finally:
++            if _SERVEUR_HTTPD is httpd:
++                _SERVEUR_HTTPD = None
++
++def arreter_serveur_web():
++    """Coupe le serveur web lancé par le menu (s'il tourne)"""
++    global _SERVEUR_HTTPD
++    if _SERVEUR_HTTPD is None:
++        return False
++    try:
++        _SERVEUR_HTTPD.shutdown()
++        _SERVEUR_HTTPD.server_close()
++    except Exception:
++        pass
++    _SERVEUR_HTTPD = None
++    return True
++
++def sous_menu_serveur():
++    while True:
++        data = charger_config()
++        actif = data.get("serveur_web", True)
++        en_marche = _SERVEUR_HTTPD is not None
++        nouvel_ecran()
++        titre("🌐 SERVEUR WEB (TABLEAU DE BORD)")
++        print(f"  Au démarrage du menu   {etat(actif)}")
++        print(f"  En marche maintenant   {etat(en_marche)}")
++        print(f"  Adresse                {couleur('http://127.0.0.1:8080 (ou 8081 si le port est pris)', GRAS)}")
++        print(couleur("  Hors menu : python script.py serveur", GRIS))
++        section("ACTIONS")
++        ligne_choix(1, "Activer / désactiver le serveur web")
++        ligne_choix(2, "Retour")
++        print()
++        choix = input(invite("Choix (1-2) : ")).strip()
++        if choix == "1":
++            actif = not actif
++            data["serveur_web"] = actif
++            sauvegarder_config(data)
++            if actif:
++                if en_marche:
++                    ok("Serveur web : activé.")
++                else:
++                    threading.Thread(target=lancer_serveur_web, daemon=True).start()
++                    ok("Serveur web : activé et démarré.")
++            else:
++                if arreter_serveur_web():
++                    ok("Serveur web : coupé.")
++                else:
++                    ok("Serveur web : désactivé au prochain démarrage.")
++        elif choix == "2":
++            break
++        else:
++            erreur("Choix invalide.")
+ 
+ def afficher_resume_demarrage(data=None):
+     """Résumé affiché au démarrage : profil, prochain changement du planning, minuteur"""
+@@ -1865,16 +2131,21 @@
+         print(f"  Prochain changement  {couleur('aucun (planning désactivé)', GRIS)}")
+     cfg_nuit = {**PLAGE_SILENCIEUSE_DEFAUT, **data.get("plage_silencieuse", {})}
+     print(f"  Plage silencieuse    {etat(cfg_nuit['actif'])} ({cfg_nuit['debut']} → {cfg_nuit['fin']}, sauf Super-VIP)")
++    manquants = [nom for nom, okk, _ in diagnostic() if not okk]
++    if manquants:
++        print(f"  Diagnostic           {couleur('⚠ à vérifier : ' + ', '.join(manquants), JAUNE)}")
++        print(couleur("     Détail : python script.py diagnostic", GRIS))
++    else:
++        print(f"  Diagnostic           {couleur('✔ tout est prêt', VERT)}")
+     print()
+ 
+ def menu():
+     """Menu interactif principal"""
+-    thread_web = threading.Thread(target=lancer_serveur_web, daemon=True)
+-    thread_web.start()
+-
+     config_depart = charger_config()
+     appliquer_theme(config_depart.get("theme", "B"))
+     verifier_stockage()
++    if config_depart.get("serveur_web", True):
++        threading.Thread(target=lancer_serveur_web, daemon=True).start()
+     afficher_banniere(anime=config_depart.get("animation", True))
+     maj_notification(config_depart)
+     afficher_resume_demarrage(config_depart)
+@@ -1952,7 +2223,17 @@
+     elif commande in ("planning", "tick"):
+         tick(verbeux=True)
+     elif commande == "profil" and len(args) > 1:
+-        definir_profil(" ".join(args[1:]))
++        definir_profil(" ".join(args[1:]), source="commande")
++    elif commande == "nuit":
++        if len(args) > 1 and args[1].lower() in ("on", "off"):
++            regler_plage_silencieuse(args[1].lower() == "on")
++        else:
++            cfg_nuit = {**PLAGE_SILENCIEUSE_DEFAUT, **charger_config().get("plage_silencieuse", {})}
++            regler_plage_silencieuse(not cfg_nuit["actif"])
++    elif commande == "diagnostic":
++        afficher_diagnostic()
++    elif commande == "boot":
++        boot()
+     elif commande == "minuteur" and len(args) > 1 and args[1].isdigit():
+         profil_min = " ".join(args[2:]) or charger_config().get("minuteur_profil", "Ne Pas Déranger")
+         demarrer_minuteur(int(args[1]), profil_min if profil_min in PROFILS else "Ne Pas Déranger")
