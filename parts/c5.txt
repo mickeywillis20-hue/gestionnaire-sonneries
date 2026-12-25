@@ -1,0 +1,345 @@
+list(raccourcis)
+
+def sous_menu_raccourcis():
+    while True:
+        data = charger_config()
+        nouvel_ecran()
+        titre("📲 RACCOURCIS & NOTIFICATION")
+        print(f"  Notification permanente   {etat(data.get('notification_permanente', False))}")
+        section("ACTIONS")
+        ligne_choix(1, "Créer les raccourcis pour l'écran d'accueil", "Widget Termux:Widget, 1 appui = 1 profil")
+        ligne_choix(2, "Activer / désactiver la notification permanente", "Boutons de changement de profil dans le volet")
+        ligne_choix(3, "Aide : tableau de bord web", "Page dans le navigateur du téléphone")
+        ligne_choix(4, "Retour")
+        print()
+        choix = input(invite("Choix (1-4) : ")).strip()
+        if choix == "1":
+            dossier, noms = creer_raccourcis()
+            ok(f"{len(noms)} raccourcis créés dans {dossier}")
+            print(couleur("  Ensuite : installe Termux:Widget, puis ajoute le widget Termux", GRIS))
+            print(couleur("  sur ton écran d'accueil (appui long ➔ Widgets).", GRIS))
+            input(invite("Entrée pour continuer "))
+        elif choix == "2":
+            data["notification_permanente"] = not data.get("notification_permanente", False)
+            sauvegarder_config(data)
+            if data["notification_permanente"]:
+                maj_notification(data)
+                ok("Notification activée (si elle n'apparaît pas : pkg install termux-api).")
+            else:
+                retirer_notification()
+                ok("Notification retirée.")
+        elif choix == "3":
+            section("TABLEAU DE BORD WEB")
+            print("  Le menu ouvert le sert déjà. Pour le garder actif menu fermé :")
+            print(couleur(f"     termux-wake-lock && python {chemin_script()} serveur &", GRAS))
+            print("  Puis ouvre dans le navigateur :")
+            print(couleur("     http://127.0.0.1:8080 (ou 8081 si le port est pris)", GRAS + CYAN))
+            input(invite("Entrée pour continuer "))
+        elif choix == "4":
+            break
+        else:
+            erreur("Choix invalide.")
+
+def sous_menu_export():
+    dossier = os.path.dirname(CONFIG_FILE)
+    while True:
+        nouvel_ecran()
+        titre("💾 EXPORT / IMPORT")
+        print(couleur(f"  Dossier : {dossier}", GRIS))
+        section("ACTIONS")
+        ligne_choix(1, "Exporter la configuration")
+        ligne_choix(2, "Importer une configuration")
+        ligne_choix(3, "Retour")
+        print()
+        choix = input(invite("Choix (1-3) : ")).strip()
+        if choix == "1":
+            cible = os.path.join(dossier, f"sonneries_export_{datetime.now():%Y%m%d_%H%M}.json")
+            try:
+                shutil.copy2(CONFIG_FILE, cible)
+                ok(f"Exporté : {os.path.basename(cible)}")
+            except Exception as e:
+                erreur(f"Export impossible : {e}")
+        elif choix == "2":
+            fichiers = sorted(glob.glob(os.path.join(dossier, "sonneries_export_*.json")), reverse=True)
+            if not fichiers:
+                erreur("Aucun fichier sonneries_export_*.json trouvé.")
+                continue
+            for i, f in enumerate(fichiers[:10], 1):
+                ligne_choix(i, os.path.basename(f))
+            n = demander_nombre("Fichier à importer : ", 1, min(10, len(fichiers)))
+            if not n:
+                continue
+            try:
+                with open(fichiers[n - 1], "r", encoding="utf-8") as f:
+                    nouvelle = json.load(f)
+                if not isinstance(nouvelle, dict) or "profil_actuel" not in nouvelle:
+                    raise ValueError("fichier non reconnu")
+            except Exception as e:
+                erreur(f"Import impossible : {e}")
+                continue
+            if input(invite("Remplacer la configuration actuelle ? (oui/non) : ")).strip().lower() == "oui":
+                if sauvegarder_config(nouvelle):
+                    maj_notification(nouvelle)
+                    ok("Configuration importée (l'ancienne est conservée en .bak).")
+        elif choix == "3":
+            break
+        else:
+            erreur("Choix invalide.")
+
+def sous_menu_outils():
+    entrees = [
+        ("⏳ Minuteur", "Ne pas déranger pendant 2 h, puis retour auto", sous_menu_minuteur),
+        ("📜 Journal des appels", "Qui a appelé, sonné ou bloqué", sous_menu_journal),
+        ("🚨 Anti-urgence", "Appels répétés = ça sonne", sous_menu_anti_urgence),
+        ("💬 SMS de réponse automatique", "Message aux appels non sonnés", sous_menu_sms),
+        ("📶 Profils selon le Wi-Fi", "Profil auto à la maison, au travail…", sous_menu_wifi),
+        ("🔊 Sonneries & vibrations", "Par catégorie de contact", sous_menu_perso),
+        ("🏷️ Groupes de contacts", "Famille, Boulot, Amis…", sous_menu_groupes),
+        ("🎨 Thèmes & animation", "Couleurs de l'appli", sous_menu_theme),
+        ("📲 Raccourcis & notification", "Widget écran d'accueil, volet Android", sous_menu_raccourcis),
+        ("💾 Export / import", "Sauvegarde et changement de téléphone", sous_menu_export),
+    ]
+    while True:
+        nouvel_ecran()
+        titre("🧰 OUTILS & EXTRAS")
+        for i, (nom, detail, _) in enumerate(entrees, 1):
+            ligne_choix(i, nom, detail)
+        ligne_choix(len(entrees) + 1, "Retour au menu principal")
+        print()
+        choix = input(invite(f"Choix (1-{len(entrees) + 1}) : ")).strip()
+        if choix.isdigit() and 1 <= int(choix) <= len(entrees):
+            entrees[int(choix) - 1][2]()
+        elif choix == str(len(entrees) + 1):
+            break
+        else:
+            erreur("Choix invalide.")
+
+# --- SERVEUR WEB LOCAL ---
+PORT_DEFAUT = 8080
+PORT_SECOURS = 8081
+
+def page_tableau_de_bord():
+    """Page HTML du tableau de bord (servie sur http://127.0.0.1:8080)"""
+    data = charger_config()
+    profil = data.get("profil_actuel", "Normal")
+    icones = {"Normal": "🔔", "Au Boulot": "💼", "Ne Pas Déranger": "🌙", "Vibreur": "📳"}
+    boutons = ""
+    for i, nom in enumerate(PROFILS):
+        actif = " actif" if nom == profil else ""
+        lien = "/set-profil?profil=" + urllib.parse.quote(nom) + "&retour=1"
+        boutons += f'<a class="btn p{i}{actif}" href="{lien}">{icones[nom]} {html.escape(nom)}</a>'
+    minut = minuteur_actif(data)
+    if minut:
+        fin = datetime.fromisoformat(minut["fin"])
+        bloc_minuteur = (f'<p>⏳ {html.escape(minut["profil"])} jusqu\'à {fin:%H:%M} (reste {texte_reste(fin)})</p>'
+                         '<a class="btn petit" href="/minuteur-stop">Arrêter le minuteur</a>')
+    else:
+        bloc_minuteur = ('<a class="btn petit" href="/minuteur?minutes=30">30 min</a>'
+                         '<a class="btn petit" href="/minuteur?minutes=60">1 h</a>'
+                         '<a class="btn petit" href="/minuteur?minutes=120">2 h</a>')
+    st = statistiques_du_jour()
+    lignes = ""
+    for e in reversed(lire_journal()[-8:]):
+        icone = "🚨" if e.get("raison") == "urgence" else ICONES_DECISION.get(e.get("decision"), "•")
+        quand = str(e.get("date", ""))[5:16].replace("T", " ")
+        nom = html.escape(e.get("nom") or e.get("numero") or "Inconnu")
+        lignes += f"<li><span>{quand}</span> {icone} {nom}</li>"
+    return f"""<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="30">
+<title>Gestionnaire de sonneries</title>
+<style>
+:root {{ color-scheme: dark; }}
+body {{ margin:0; padding:18px; background:#0b0b10; color:#eee; font-family:system-ui,sans-serif; }}
+h1 {{ font-size:20px; margin:0 0 4px; }} h2 {{ font-size:14px; color:#9aa; margin:22px 0 8px; font-weight:600; }}
+.actuel {{ font-size:15px; color:#9aa; margin-bottom:14px; }} .actuel b {{ color:#ffaf00; }}
+.btn {{ display:block; padding:18px; margin:10px 0; border-radius:14px; text-decoration:none; color:#fff;
+       font-size:18px; background:#1d1d29; border:2px solid #333; text-align:center; }}
+.btn.actif {{ border-color:#5f87ff; background:#1f2a52; }}
+.p0.actif {{ border-color:#5fff5f; }} .p1.actif {{ border-color:#ffff5f; }} .p2.actif {{ border-color:#ff5f5f; }} .p3.actif {{ border-color:#5fd7ff; }}
+.petit {{ display:inline-block; padding:12px 18px; font-size:15px; margin:4px 6px 4px 0; }}
+ul {{ list-style:none; padding:0; margin:0; }} li {{ padding:7px 0; border-bottom:1px solid #222; }} li span {{ color:#789; font-size:13px; margin-right:6px; }}
+</style></head><body>
+<h1>📞 Gestionnaire de sonneries</h1>
+<div class="actuel">Profil actuel : <b>{html.escape(profil)}</b></div>
+{boutons}
+<h2>⏳ Minuteur</h2>{bloc_minuteur}
+<h2>📊 Aujourd'hui</h2>
+<p>{st['total']} appels · {st['sonne']} 🔔 · {st['silence']} 🔕 · {st['urgence']} 🚨</p>
+<h2>📜 Derniers appels</h2><ul>{lignes or '<li>Aucun appel enregistré</li>'}</ul>
+</body></html>"""
+
+class ServerHandler(BaseHTTPRequestHandler):
+    def _repondre(self, code, contenu, type_mime="text/plain; charset=utf-8"):
+        corps = contenu.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", type_mime)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", str(len(corps)))
+        self.end_headers()
+        self.wfile.write(corps)
+
+    def _retour(self):
+        self.send_response(303)
+        self.send_header("Location", "/")
+        self.end_headers()
+
+    def do_GET(self):
+        url = urllib.parse.urlparse(self.path)
+        params = urllib.parse.parse_qs(url.query)
+        if url.path == "/":
+            self._repondre(200, page_tableau_de_bord(), "text/html; charset=utf-8")
+        elif url.path == "/status":
+            data = charger_config()
+            self._repondre(200, json.dumps({"profil": data.get("profil_actuel", "Normal"),
+                                            "minuteur": minuteur_actif(data),
+                                            "aujourdhui": statistiques_du_jour()}, ensure_ascii=False),
+                           "application/json; charset=utf-8")
+        elif url.path.startswith("/set-profil"):
+            nouveau_profil = params.get("profil", ["Normal"])[0]
+            if nouveau_profil not in PROFILS:
+                self._repondre(400, "Profil inconnu")
+                return
+            definir_profil(nouveau_profil, verbeux=False)
+            print(f"\n[🌐 API] Profil basculé à distance vers : {nouveau_profil}")
+            if params.get("retour"):
+                self._retour()
+            else:
+                self._repondre(200, "OK")
+        elif url.path == "/minuteur":
+            try:
+                minutes = max(1, min(1440, int(params.get("minutes", ["60"])[0])))
+            except ValueError:
+                self._repondre(400, "Durée invalide")
+                return
+            profil = charger_config().get("minuteur_profil", "Ne Pas Déranger")
+            demarrer_minuteur(minutes, profil)
+            self._retour()
+        elif url.path == "/minuteur-stop":
+            arreter_minuteur()
+            self._retour()
+        else:
+            self._repondre(404, "Introuvable")
+
+    def log_message(self, format, *args):
+        return
+
+def demarrer_serveur(verbeux=False):
+    """Démarre le serveur sur 8080, sinon 8081. Retourne (httpd, port) ou (None, None)."""
+    derniere_erreur = None
+    for port in (PORT_DEFAUT, PORT_SECOURS):
+        try:
+            httpd = HTTPServer(("127.0.0.1", port), ServerHandler)
+            if verbeux:
+                print(f"Tableau de bord : http://127.0.0.1:{port}")
+            return httpd, port
+        except OSError as e:
+            derniere_erreur = e
+    if verbeux:
+        print(f"Impossible de démarrer le serveur (ports {PORT_DEFAUT} et {PORT_SECOURS}) : {derniere_erreur}")
+    return None, None
+
+def lancer_serveur_web():
+    """Lance le serveur HTTP en arrière-plan (thread)"""
+    httpd, port = demarrer_serveur(verbeux=False)
+    if httpd:
+        if port != PORT_DEFAUT:
+            info(f"Port {PORT_DEFAUT} occupé : tableau de bord sur http://127.0.0.1:{port}")
+        httpd.serve_forever()
+
+def menu():
+    """Menu interactif principal"""
+    thread_web = threading.Thread(target=lancer_serveur_web, daemon=True)
+    thread_web.start()
+
+    config_depart = charger_config()
+    appliquer_theme(config_depart.get("theme", "B"))
+    verifier_stockage()
+    afficher_banniere(anime=config_depart.get("animation", True))
+    maj_notification(config_depart)
+
+    while True:
+        tick(verbeux=True)
+        data = charger_config()
+        profil = data.get('profil_actuel', 'Normal')
+        regles = data.get('regles_globales', {})
+
+        nouvel_ecran()
+        couleur_profil = COULEURS_PROFILS.get(profil, CYAN)
+        titre("🏢 GESTIONNAIRE GLOBAL · APPELS & NOTIFS", couleur_profil)
+        afficher_tableau_de_bord(data)
+
+        section("🎛️ CHOISIR UN PROFIL")
+        profils_affiches = [
+            (1, "Normal", "Sonneries VIP et Normales actives."),
+            (2, "Au Boulot", "Seuls les Super-VIP et VIP sonnent."),
+            (3, "Ne Pas Déranger", "Silencieux total - Sauf Super-VIP."),
+            (4, "Vibreur", "Mode vibreur pour tous - Sauf Super-VIP."),
+        ]
+        for num, nom_profil, description in profils_affiches:
+            repere = couleur("  ◄ ACTIF", VERT) if nom_profil == profil else ""
+            ligne_choix(num, couleur(nom_profil, COULEURS_PROFILS[nom_profil]) + repere, description)
+
+        section("⚙️ CONTACTS & OPTIONS")
+        ligne_choix(5, "Gérer les contacts", "Super-VIP, VIP, Normal, Silencieux")
+        ligne_choix(6, "Options de notifications")
+        ligne_choix(7, "Planning automatique", "Profils selon les jours et les horaires")
+        ligne_choix(8, "Outils & extras", "Minuteur, journal, Wi-Fi, SMS, groupes, thèmes…")
+        ligne_choix(9, "Quitter")
+        print()
+
+        choix = input(invite("Choisis une option (1-9) : ")).strip()
+
+        if choix in ("1", "2", "3", "4"):
+            definir_profil(PROFILS[int(choix) - 1])
+        elif choix == "5":
+            sous_menu_contacts()
+        elif choix == "6":
+            sous_menu_notifications(regles, data)
+        elif choix == "7":
+            sous_menu_planning()
+        elif choix == "8":
+            sous_menu_outils()
+        elif choix == "9":
+            info("À bientôt !")
+            break
+        else:
+            erreur("Option invalide.")
+
+def serveur_au_premier_plan():
+    """Serveur web seul (sans menu) : http://127.0.0.1:8080"""
+    httpd, port = demarrer_serveur(verbeux=True)
+    if not httpd:
+        return
+    print(f"Tableau de bord sur http://127.0.0.1:{port} (Ctrl+C pour arrêter)")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    commande = args[0] if args else ""
+    if commande == "appel" and len(args) > 1:
+        gerer_appel_entrant(args[1])
+    elif commande == "notif" and len(args) > 1:
+        inconnu = len(args) > 2 and args[2].lower() in ("inconnu", "inconnue", "1", "true")
+        print("SONNE" if evaluer_notification(args[1], inconnu) else "SILENCE")
+    elif commande == "test" and len(args) > 1:
+        mode_test(args[1])
+    elif commande in ("planning", "tick"):
+        tick(verbeux=True)
+    elif commande == "profil" and len(args) > 1:
+        definir_profil(" ".join(args[1:]))
+    elif commande == "minuteur" and len(args) > 1 and args[1].isdigit():
+        profil_min = " ".join(args[2:]) or charger_config().get("minuteur_profil", "Ne Pas Déranger")
+        demarrer_minuteur(int(args[1]), profil_min if profil_min in PROFILS else "Ne Pas Déranger")
+    elif commande == "minuteur-stop":
+        arreter_minuteur()
+    elif commande == "veilleur":
+        veilleur()
+    elif commande == "serveur":
+        serveur_au_premier_plan()
+    else:
+        menu()
