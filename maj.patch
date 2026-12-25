@@ -87,6 +87,7 @@
 +    print(f"  🌙 Plage silencieuse    {etat(cfg_nuit['actif'])} ({cfg_nuit['debut']} → {cfg_nuit['fin']}, sauf Super-VIP)")
  
      contacts = data.get("contacts", {})
+     nombres = {m: sum(1 for i in contacts.values() if i.get("mode", "VIP") == m) for m in MODES}
 @@ -701,7 +743,10 @@
  
      mode_sonnerie, message = decider_sonnerie(profil_actuel, contact_trouve, mode_contact, regles, nom_contact)
