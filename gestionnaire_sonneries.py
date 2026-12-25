@@ -137,6 +137,7 @@ def config_par_defaut():
             "notifications_inconnues_silencieuses": True,
             "bloquer_toutes_notifications": False
         },
+        "plage_silencieuse": {"actif": True, "debut": "22:00", "fin": "07:00"},
         "contacts": {}
     }
 
@@ -220,6 +221,34 @@ def cmd_sonnerie(mode, verbeux=False):
 def mode_sonnerie_pour_profil(profil):
     """Mode sonnerie à appliquer tout de suite quand on choisit un profil"""
     return MODES_SONNERIE_PROFIL.get(profil, 2)
+
+# --- PLAGE SILENCIEUSE (NUIT) ---
+PLAGE_SILENCIEUSE_DEFAUT = {"actif": True, "debut": "22:00", "fin": "07:00"}
+
+def dans_intervalle_horaire(debut, fin, maintenant):
+    """Vrai si l'heure de 'maintenant' est entre debut et fin (plage qui peut passer minuit)"""
+    h = maintenant.strftime("%H:%M")
+    if debut <= fin:
+        return debut <= h < fin
+    return h >= debut or h < fin
+
+def plage_silencieuse_active(data=None, maintenant=None):
+    """Vrai si la plage silencieuse est activée et que l'heure actuelle est dedans.
+    Pendant cette plage, seul un contact Super-VIP peut faire sonner."""
+    data = data if data is not None else charger_config()
+    cfg = {**PLAGE_SILENCIEUSE_DEFAUT, **data.get("plage_silencieuse", {})}
+    if not cfg.get("actif"):
+        return False
+    return dans_intervalle_horaire(cfg["debut"], cfg["fin"], maintenant or datetime.now())
+
+def libelle_plage_silencieuse(data=None):
+    """Texte court de la plage silencieuse, par exemple '22h-7h'"""
+    data = data if data is not None else charger_config()
+    cfg = {**PLAGE_SILENCIEUSE_DEFAUT, **data.get("plage_silencieuse", {})}
+    def court(t):
+        hh, mm = t.split(":")[:2]
+        return f"{int(hh)}h{mm}" if mm != "00" else f"{int(hh)}h"
+    return f"{court(cfg['debut'])}-{court(cfg['fin'])}"
 
 # --- PLANNING AUTOMATIQUE ---
 PROFILS = ["Normal", "Au Boulot", "Ne Pas Déranger", "Vibreur"]
@@ -573,7 +602,12 @@ def eval_notification(expediteur, est_inconnu=False):
     if regles.get("bloquer_toutes_notifications", False):
         return "silence", "blocage_total", "Notification bloquée (blocage total actif)."
 
+    nuit = plage_silencieuse_active(data)
+    texte_nuit = libelle_plage_silencieuse(data)
+
     if est_inconnu:
+        if nuit:
+            return "silence", "plage_silencieuse", f"Notification silencieuse (plage silencieuse {texte_nuit}, sauf Super-VIP)."
         if regles.get("notifications_inconnues_silencieuses", True):
             return "silence", "inconnu", "Notification d'un inconnu rendue silencieuse."
         return "sonne", "inconnu_autorise", "Notification d'un inconnu autorisée."
@@ -587,14 +621,20 @@ def eval_notification(expediteur, est_inconnu=False):
             break
 
     if mode_contact is None:
+        if nuit:
+            return "silence", "plage_silencieuse", f"Notification silencieuse (plage silencieuse {texte_nuit}, sauf Super-VIP)."
         if regles.get("notifications_inconnues_silencieuses", True):
             return "silence", "inconnu", "Notification d'un numéro non répertorié rendue silencieuse."
         return "sonne", "non_classe", "Notification autorisée (numéro non répertorié)."
 
+    if mode_contact == "Super-VIP":
+        return "sonne", "super-vip", f"Notification prioritaire autorisée pour {nom_trouve} (Super-VIP)."
+    if nuit:
+        return "silence", "plage_silencieuse", f"Notification de {nom_trouve} silencieuse (plage silencieuse {texte_nuit}, sauf Super-VIP)."
     if mode_contact == "Silencieux":
         return "silence", "silencieux", f"Notification de {nom_trouve} bloquée (contact en mode Silencieux)."
-    if mode_contact in ("Super-VIP", "VIP"):
-        return "sonne", mode_contact.lower(), f"Notification prioritaire autorisée pour {nom_trouve} ({mode_contact})."
+    if mode_contact == "VIP":
+        return "sonne", "vip", f"Notification prioritaire autorisée pour {nom_trouve} (VIP)."
     return "sonne", "normal", f"Notification autorisée pour {nom_trouve}."
 
 def evaluer_notification(expediteur, est_inconnu=False):
@@ -650,6 +690,8 @@ def afficher_tableau_de_bord(data):
     print(f"  🔒 Inconnus silencieux  {etat(regles.get('inconnus_silencieux', True))}")
     print(f"  🔕 Notifs inconnues     {etat(regles.get('notifications_inconnues_silencieuses', True))}")
     print(f"  🚫 Blocage total notifs {etat(regles.get('bloquer_toutes_notifications', False))}")
+    cfg_nuit = {**PLAGE_SILENCIEUSE_DEFAUT, **data.get("plage_silencieuse", {})}
+    print(f"  🌙 Plage silencieuse    {etat(cfg_nuit['actif'])} ({cfg_nuit['debut']} → {cfg_nuit['fin']}, sauf Super-VIP)")
 
     contacts = data.get("contacts", {})
     nombres = {m: sum(1 for i in contacts.values() if i.get("mode", "VIP") == m) for m in MODES}
@@ -701,7 +743,10 @@ def analyser_appel(numero_entrant, data=None):
 
     mode_sonnerie, message = decider_sonnerie(profil_actuel, contact_trouve, mode_contact, regles, nom_contact)
     raison = "profil"
-    if (mode_sonnerie != 2 and not (contact_trouve and mode_contact == "Silencieux")
+    if plage_silencieuse_active(data) and not (contact_trouve and mode_contact == "Super-VIP"):
+        mode_sonnerie, raison = 0, "plage_silencieuse"
+        message += f"\n[🌙] Plage silencieuse ({libelle_plage_silencieuse(data)}) : seul un Super-VIP peut sonner."
+    elif (mode_sonnerie != 2 and not (contact_trouve and mode_contact == "Silencieux")
             and anti_urgence_declenchee(data, numero_entrant)):
         mode_sonnerie, raison = 2, "urgence"
         message += "\n[🚨] Appel répété : sonnerie forcée (anti-urgence)."
@@ -755,8 +800,10 @@ def mode_test(numero_entrant):
         print(f"  Contact             {couleur(resultat['nom'], GRAS)} · {badge_mode(resultat['mode_contact'])}")
     else:
         print(f"  Contact             {couleur('inconnu (non répertorié)', GRIS)}")
-    print(f"  Décision            {couleur(resultat['decision'].upper(), GRAS)}" + (" (anti-urgence)" if resultat["raison"] == "urgence" else ""))
-    print(f"  {resultat['message'].splitlines()[0]}")
+    suffixe = {"urgence": " (anti-urgence)", "plage_silencieuse": " (plage silencieuse)"}.get(resultat["raison"], "")
+    print(f"  Décision            {couleur(resultat['decision'].upper(), GRAS)}{suffixe}")
+    for ligne_message in resultat["message"].splitlines():
+        print(f"  {ligne_message}")
     print()
     print(couleur("  Rien n'a été changé, rien n'a été enregistré dans le journal.", GRIS))
     print()
@@ -1018,17 +1065,19 @@ def sous_menu_contacts():
 def sous_menu_notifications(regles, data):
     """Sous-menu dédié au paramétrage précis des notifications"""
     while True:
+        cfg_nuit = {**PLAGE_SILENCIEUSE_DEFAUT, **data.get("plage_silencieuse", {})}
         nouvel_ecran()
         titre("🔔 GESTION DES NOTIFICATIONS")
         ligne_choix(1, f"Inconnus silencieux (Appels)    {etat(regles.get('inconnus_silencieux', True))}")
         ligne_choix(2, f"Notifs inconnues silencieuses   {etat(regles.get('notifications_inconnues_silencieuses', True))}")
         ligne_choix(3, f"Couper toutes les notifications {etat(regles.get('bloquer_toutes_notifications', False))}")
-        ligne_choix(4, "Retour au menu principal")
-        print(couleur("\n  (choisis 1, 2 ou 3 pour activer / désactiver)", GRIS))
+        ligne_choix(4, f"Plage silencieuse ({cfg_nuit['debut']} → {cfg_nuit['fin']}, sauf Super-VIP)   {etat(cfg_nuit['actif'])}")
+        ligne_choix(5, "Retour au menu principal")
+        print(couleur("\n  (choisis 1 à 4 pour activer / désactiver)", GRIS))
         print(couleur("  Test : python script.py notif 0612345678", GRIS))
         print()
 
-        choix = input(invite("Choix (1-4) : ")).strip()
+        choix = input(invite("Choix (1-5) : ")).strip()
 
         if choix == "1":
             regles["inconnus_silencieux"] = not regles.get("inconnus_silencieux", True)
@@ -1046,6 +1095,11 @@ def sous_menu_notifications(regles, data):
             sauvegarder_config(data)
             ok(f"Bloquer toutes les notifications : {regles['bloquer_toutes_notifications']}")
         elif choix == "4":
+            cfg_nuit["actif"] = not cfg_nuit["actif"]
+            data["plage_silencieuse"] = cfg_nuit
+            sauvegarder_config(data)
+            ok(f"Plage silencieuse : {cfg_nuit['actif']}")
+        elif choix == "5":
             break
         else:
             erreur("Choix invalide.")
@@ -1788,6 +1842,31 @@ def lancer_serveur_web():
             info(f"Port {PORT_DEFAUT} occupé : tableau de bord sur http://127.0.0.1:{port}")
         httpd.serve_forever()
 
+def afficher_resume_demarrage(data=None):
+    """Résumé affiché au démarrage : profil, prochain changement du planning, minuteur"""
+    data = data if data is not None else charger_config()
+    maintenant = datetime.now()
+    profil = data.get("profil_actuel", "Normal")
+    titre("📋 RÉSUMÉ DE DÉMARRAGE")
+    print(f"  Profil actuel        {couleur(profil, GRAS + COULEURS_PROFILS.get(profil, CYAN))}")
+    minut = minuteur_actif(data)
+    if minut:
+        fin = datetime.fromisoformat(minut["fin"])
+        print(f"  Minuteur en cours    {couleur(minut.get('profil', 'Ne Pas Déranger'), GRAS)} jusqu'à {fin:%H:%M} (reste {texte_reste(fin)}, retour à {minut.get('precedent', 'Normal')})")
+    else:
+        print(f"  Minuteur en cours    {couleur('aucun', GRIS)}")
+    planning = {**planning_par_defaut(), **data.get("planning", {})}
+    prochain = prochain_changement(planning, maintenant)
+    if prochain:
+        quand, cible = prochain
+        jour = "" if quand.date() == maintenant.date() else f"{JOURS[quand.weekday()]} "
+        print(f"  Prochain changement  {couleur(f'{jour}{quand:%H:%M}', GRAS)} → {couleur(cible, COULEURS_PROFILS.get(cible, CYAN))}")
+    else:
+        print(f"  Prochain changement  {couleur('aucun (planning désactivé)', GRIS)}")
+    cfg_nuit = {**PLAGE_SILENCIEUSE_DEFAUT, **data.get("plage_silencieuse", {})}
+    print(f"  Plage silencieuse    {etat(cfg_nuit['actif'])} ({cfg_nuit['debut']} → {cfg_nuit['fin']}, sauf Super-VIP)")
+    print()
+
 def menu():
     """Menu interactif principal"""
     thread_web = threading.Thread(target=lancer_serveur_web, daemon=True)
@@ -1798,6 +1877,8 @@ def menu():
     verifier_stockage()
     afficher_banniere(anime=config_depart.get("animation", True))
     maj_notification(config_depart)
+    afficher_resume_demarrage(config_depart)
+    input(invite("Appuie sur Entrée pour ouvrir le menu "))
 
     while True:
         tick(verbeux=True)
