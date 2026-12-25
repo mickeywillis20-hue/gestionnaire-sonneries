@@ -1,0 +1,362 @@
+verbeux=True):
+    data = charger_config()
+    regles = data.get("wifi_regles", {})
+    if not regles or data.get("minuteur"):
+        return False
+    ssid = ssid_actuel()
+    etat_wifi = data.get("wifi_etat", {})
+    dernier = etat_wifi.get("ssid")
+    if ssid == dernier:
+        return False
+    if ssid in regles:
+        precedent = etat_wifi.get("precedent") if dernier in regles else data.get("profil_actuel", "Normal")
+        data["wifi_etat"] = {"ssid": ssid, "precedent": precedent}
+        data["profil_actuel"] = regles[ssid]
+        message = f"Wi-Fi {ssid} : profil basculé vers {regles[ssid]}"
+    elif dernier in regles:
+        retour = etat_wifi.get("precedent") or "Normal"
+        data["wifi_etat"] = {"ssid": ssid, "precedent": None}
+        data["profil_actuel"] = retour
+        message = f"Wi-Fi {dernier} quitté : retour au profil {retour}"
+    else:
+        data["wifi_etat"] = {"ssid": ssid, "precedent": None}
+        message = None
+    sauvegarder_config(data)
+    if message:
+        cmd_sonnerie(mode_sonnerie_pour_profil(data.get("profil_actuel", "Normal")))
+    maj_notification(data)
+    if message and verbeux:
+        info(message)
+    return message is not None
+
+def tick(verbeux=True):
+    """Vérifications périodiques : minuteur, planning, Wi-Fi"""
+    verifier_minuteur(verbeux)
+    appliquer_planning(verbeux)
+    appliquer_wifi(verbeux)
+
+# --- ANTI-URGENCE, SMS AUTO, VIBRATIONS ---
+ANTI_URGENCE_DEFAUT = {"actif": False, "appels": 2, "minutes": 5}
+SMS_AUTO_DEFAUT = {
+    "actif": False,
+    "message": "Je ne peux pas répondre pour le moment, je te rappelle dès que possible.",
+    "categories": ["VIP", "Normal"],
+    "inconnus": False,
+    "delai_minutes": 30
+}
+VIBRATIONS = {"aucune": [], "courte": [300], "double": [300, 300], "longue": [1500]}
+
+def anti_urgence_declenchee(data, numero):
+    cfg = {**ANTI_URGENCE_DEFAUT, **data.get("anti_urgence", {})}
+    if not cfg["actif"] or not numero:
+        return False
+    limite = datetime.now() - timedelta(minutes=cfg["minutes"])
+    recents = 0
+    for e in lire_journal():
+        try:
+            quand = datetime.fromisoformat(e["date"])
+        except Exception:
+            continue
+        if quand >= limite and memes_numeros(e.get("numero", ""), numero):
+            recents += 1
+    return recents >= cfg["appels"] - 1
+
+def sms_a_envoyer(data, numero, contact_trouve, mode_contact):
+    cfg = {**SMS_AUTO_DEFAUT, **data.get("sms_auto", {})}
+    if not cfg["actif"] or not numero:
+        return None
+    cible = (mode_contact in cfg["categories"]) if contact_trouve else cfg["inconnus"]
+    if not cible:
+        return None
+    limite = datetime.now() - timedelta(minutes=cfg["delai_minutes"])
+    for e in lire_journal():
+        try:
+            quand = datetime.fromisoformat(e["date"])
+        except Exception:
+            continue
+        if e.get("sms") and quand >= limite and memes_numeros(e.get("numero", ""), numero):
+            return None
+    return cfg["message"]
+
+def envoyer_sms(numero, message):
+    try:
+        subprocess.run(["termux-sms-send", "-n", numero, message], check=False, timeout=20)
+        return True
+    except Exception:
+        return False
+
+def arreter_son_apres(delai=8):
+    """Coupe le son d'alerte lancé par termux-media-player après quelques secondes"""
+    def _stop():
+        try:
+            subprocess.run(["termux-media-player", "stop"], check=False, timeout=5, capture_output=True)
+        except Exception:
+            pass
+    try:
+        threading.Timer(delai, _stop).start()
+    except Exception:
+        pass
+
+def jouer_personnalisation(data, categorie, infos_contact):
+    """Vibration et son d'alerte propres à la catégorie (ou au contact)"""
+    perso = data.get("personnalisation", {}).get(categorie or "", {})
+    son = (infos_contact or {}).get("sonnerie_appel") or perso.get("son", "")
+    try:
+        for i, ms in enumerate(VIBRATIONS.get(perso.get("vibration", "aucune"), [])):
+            if i:
+                time.sleep(0.3)
+            subprocess.run(["termux-vibrate", "-d", str(ms), "-f"], check=False, timeout=5)
+        if son and os.path.exists(son):
+            subprocess.Popen(["termux-media-player", "play", son],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            arreter_son_apres(8)
+    except Exception:
+        pass
+
+# --- NOTIFICATIONS : ÉVALUATION ---
+def eval_notification(expediteur, est_inconnu=False):
+    """Décide si une notification (SMS, message...) doit sonner ou rester silencieuse.
+    Retourne (decision, raison, message) avec decision = 'sonne' ou 'silence'."""
+    data = charger_config()
+    regles = data.get("regles_globales", {})
+    contacts = data.get("contacts", {})
+
+    if regles.get("bloquer_toutes_notifications", False):
+        return "silence", "blocage_total", "Notification bloquée (blocage total actif)."
+
+    if est_inconnu:
+        if regles.get("notifications_inconnues_silencieuses", True):
+            return "silence", "inconnu", "Notification d'un inconnu rendue silencieuse."
+        return "sonne", "inconnu_autorise", "Notification d'un inconnu autorisée."
+
+    mode_contact = None
+    nom_trouve = ""
+    for nom, infos in contacts.items():
+        if nom.lower() == str(expediteur).lower() or memes_numeros(infos.get("numero", ""), expediteur):
+            mode_contact = infos.get("mode", "Normal")
+            nom_trouve = nom
+            break
+
+    if mode_contact is None:
+        if regles.get("notifications_inconnues_silencieuses", True):
+            return "silence", "inconnu", "Notification d'un numéro non répertorié rendue silencieuse."
+        return "sonne", "non_classe", "Notification autorisée (numéro non répertorié)."
+
+    if mode_contact == "Silencieux":
+        return "silence", "silencieux", f"Notification de {nom_trouve} bloquée (contact en mode Silencieux)."
+    if mode_contact in ("Super-VIP", "VIP"):
+        return "sonne", mode_contact.lower(), f"Notification prioritaire autorisée pour {nom_trouve} ({mode_contact})."
+    return "sonne", "normal", f"Notification autorisée pour {nom_trouve}."
+
+def evaluer_notification(expediteur, est_inconnu=False):
+    """Ancienne interface : retourne True si la notification doit sonner"""
+    decision, _, message = eval_notification(expediteur, est_inconnu)
+    print(message)
+    return decision == "sonne"
+
+# --- TABLEAU DE BORD ---
+JOURS_LONGS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
+MOIS = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet",
+        "août", "septembre", "octobre", "novembre", "décembre"]
+MODES = ["Super-VIP", "VIP", "Normal", "Silencieux"]
+
+def date_en_francais(dt):
+    return f"{JOURS_LONGS[dt.weekday()]} {dt.day} {MOIS[dt.month - 1]} · {dt:%H:%M}"
+
+def prochain_changement(planning, maintenant):
+    """(date, profil) du prochain changement du planning, ou None"""
+    if not planning.get("actif"):
+        return None
+    avant = dans_la_plage(planning, maintenant)
+    t = maintenant.replace(second=0, microsecond=0)
+    for _ in range(7 * 24 * 60):
+        t += timedelta(minutes=1)
+        if dans_la_plage(planning, t) != avant:
+            cible = planning["profil_hors_plage"] if avant else planning["profil_dans_plage"]
+            return t, cible
+    return None
+
+def barre(n, maximum, largeur=12):
+    if n <= 0 or maximum <= 0:
+        return ""
+    return "▇" * max(1, round(n / maximum * largeur))
+
+def afficher_tableau_de_bord(data):
+    maintenant = datetime.now()
+    profil = data.get("profil_actuel", "Normal")
+    regles = data.get("regles_globales", {})
+    couleur_profil = COULEURS_PROFILS.get(profil, CYAN)
+    print(f"  🕐 {couleur(date_en_francais(maintenant), GRAS)}")
+    print(f"  📌 Profil actuel        {couleur('[ ' + profil.upper() + ' ]', GRAS + couleur_profil)}")
+    minut = minuteur_actif(data)
+    if minut:
+        fin = datetime.fromisoformat(minut["fin"])
+        print(f"  ⏳ Minuteur             {couleur('reste ' + texte_reste(fin), GRAS + JAUNE)} (→ {minut.get('precedent', 'Normal')})")
+    planning = {**planning_par_defaut(), **data.get("planning", {})}
+    prochain = prochain_changement(planning, maintenant)
+    if prochain and not minut:
+        quand, cible = prochain
+        jour = "" if quand.date() == maintenant.date() else f"{JOURS[quand.weekday()]} "
+        print(f"  ⏭️  Prochain changement  {couleur(f'{jour}{quand:%H:%M}', GRAS)} → {couleur(cible, COULEURS_PROFILS.get(cible, CYAN))}")
+    print(f"  🔒 Inconnus silencieux  {etat(regles.get('inconnus_silencieux', True))}")
+    print(f"  🔕 Notifs inconnues     {etat(regles.get('notifications_inconnues_silencieuses', True))}")
+    print(f"  🚫 Blocage total notifs {etat(regles.get('bloquer_toutes_notifications', False))}")
+
+    contacts = data.get("contacts", {})
+    nombres = {m: sum(1 for i in contacts.values() if i.get("mode", "VIP") == m) for m in MODES}
+    maximum = max(nombres.values()) if nombres else 0
+    section(f"👥 CONTACTS ({len(contacts)})")
+    for m in MODES:
+        print(f"  {badge_mode(m):<22} {couleur(barre(nombres[m], maximum), COULEURS_MODES[m])} {nombres[m]}")
+    st = statistiques_du_jour()
+    print(f"\n  📞 Aujourd'hui : {couleur(str(st['total']), GRAS)} appels · "
+          f"{st['sonne']} 🔔 · {st['silence']} 🔕 · {st['urgence']} 🚨")
+
+def decider_sonnerie(profil_actuel, contact_trouve, mode_contact, regles, nom_contact):
+    """Retourne (mode_sonnerie, message) : 2 = sonnerie, 1 = vibreur, 0 = silence"""
+    if contact_trouve and mode_contact == "Super-VIP":
+        return 2, f"[✔] Super-VIP reconnu : {nom_contact} ! Passage forcé en sonnerie."
+    if profil_actuel == "Ne Pas Déranger":
+        return 0, "[✔] Mode Ne Pas Déranger actif : Silencieux total."
+    if profil_actuel == "Vibreur":
+        return 1, "[✔] Mode Vibreur actif : Forcé en vibreur pour tout le monde."
+    if contact_trouve:
+        message = f"[✔] Contact reconnu : {nom_contact} (Mode: {mode_contact})"
+        if profil_actuel == "Au Boulot":
+            return (2 if mode_contact in ["Super-VIP", "VIP"] else 0), message
+        return (0 if mode_contact == "Silencieux" else 2), message
+    message = "[*] Numéro inconnu ou non répertorié."
+    if profil_actuel == "Au Boulot" and regles.get("inconnus_silencieux", True):
+        return 0, message
+    return 2, message
+
+def analyser_appel(numero_entrant, data=None):
+    """Calcule ce qui se passerait pour un appel entrant, sans rien changer.
+    Retourne un dict avec contact, mode, profil, mode_sonnerie, decision, raison, message."""
+    data = data if data is not None else charger_config()
+    profil_actuel = data.get("profil_actuel", "Normal")
+    contacts = data.get("contacts", {})
+    regles = data.get("regles_globales", {})
+
+    contact_trouve = False
+    mode_contact = "Normal"
+    nom_contact = ""
+    infos_contact = None
+    for nom, infos in contacts.items():
+        if memes_numeros(infos.get("numero", ""), numero_entrant):
+            contact_trouve = True
+            mode_contact = infos.get("mode", "VIP")
+            nom_contact = nom
+            infos_contact = infos
+            break
+
+    mode_sonnerie, message = decider_sonnerie(profil_actuel, contact_trouve, mode_contact, regles, nom_contact)
+    raison = "profil"
+    if (mode_sonnerie != 2 and not (contact_trouve and mode_contact == "Silencieux")
+            and anti_urgence_declenchee(data, numero_entrant)):
+        mode_sonnerie, raison = 2, "urgence"
+        message += "\n[🚨] Appel répété : sonnerie forcée (anti-urgence)."
+
+    return {
+        "numero": numero_entrant, "contact_trouve": contact_trouve, "nom": nom_contact,
+        "mode_contact": mode_contact if contact_trouve else None, "infos_contact": infos_contact,
+        "profil": profil_actuel, "mode_sonnerie": mode_sonnerie,
+        "decision": {2: "sonne", 1: "vibre", 0: "silence"}[mode_sonnerie],
+        "raison": raison, "message": message,
+    }
+
+def gerer_appel_entrant(numero_entrant):
+    """Gère l'application des profils et des règles selon les niveaux (Super-VIP, VIP, Normal, Silencieux)"""
+    verifier_minuteur(verbeux=False)
+    appliquer_planning(verbeux=False)
+    data = charger_config()
+
+    print(f"[*] Profil actif : {data.get('profil_actuel', 'Normal')}")
+    print(f"[*] Appel entrant de : {numero_entrant}")
+
+    resultat = analyser_appel(numero_entrant, data)
+    print(resultat["message"])
+    mode_sonnerie = resultat["mode_sonnerie"]
+
+    cmd_sonnerie(mode_sonnerie)
+
+    # 4. VIBRATION / SON PERSONNALISÉS, OU SMS AUTOMATIQUE SI L'APPEL N'A PAS SONNÉ
+    sms_envoye = False
+    if mode_sonnerie == 2:
+        jouer_personnalisation(data, resultat["mode_contact"], resultat["infos_contact"])
+    else:
+        texte_sms = sms_a_envoyer(data, numero_entrant, resultat["contact_trouve"], resultat["mode_contact"] or "Normal")
+        if texte_sms:
+            sms_envoye = envoyer_sms(numero_entrant, texte_sms)
+            if sms_envoye:
+                print("[✉] SMS automatique envoyé.")
+
+    enregistrer_appel(numero_entrant, resultat["nom"], resultat["mode_contact"],
+                      resultat["profil"], resultat["decision"], resultat["raison"], sms_envoye)
+
+def mode_test(numero_entrant):
+    """Affiche ce qui se passerait pour un numéro, sans rien modifier sur le téléphone"""
+    data = charger_config()
+    resultat = analyser_appel(numero_entrant, data)
+    print()
+    titre("🧪 TEST · AUCUN CHANGEMENT EFFECTUÉ")
+    print(f"  Numéro testé        {couleur(numero_entrant, TEL)}")
+    print(f"  Profil actif        {couleur(resultat['profil'], GRAS)}")
+    if resultat["contact_trouve"]:
+        print(f"  Contact             {couleur(resultat['nom'], GRAS)} · {badge_mode(resultat['mode_contact'])}")
+    else:
+        print(f"  Contact             {couleur('inconnu (non répertorié)', GRIS)}")
+    print(f"  Décision            {couleur(resultat['decision'].upper(), GRAS)}" + (" (anti-urgence)" if resultat["raison"] == "urgence" else ""))
+    print(f"  {resultat['message'].splitlines()[0]}")
+    print()
+    print(couleur("  Rien n'a été changé, rien n'a été enregistré dans le journal.", GRIS))
+    print()
+
+def lister_contacts_repertoire():
+    """Retourne les contacts du téléphone triés par nom (None si lecture impossible)"""
+    try:
+        res = subprocess.run(
+            ["termux-contact-list"],
+            capture_output=True, text=True, timeout=20
+        )
+        contacts = json.loads(res.stdout)
+    except Exception as e:
+        erreur(f"Impossible de lire le répertoire : {e}")
+        return None
+    contacts = [c for c in contacts if c.get("name")]
+    return sorted(contacts, key=lambda c: c["name"].lower())
+
+def trouver_enregistre(contact, enregistres):
+    """Retourne les infos enregistrées d'un contact du répertoire (par nom, sinon par numéro), ou None"""
+    if contact["name"] in enregistres:
+        return enregistres[contact["name"]]
+    num = contact.get("number", "")
+    if num:
+        for infos in enregistres.values():
+            if memes_numeros(infos.get("numero", ""), num):
+                return infos
+    return None
+
+def categorie_du_contact(contact, enregistres):
+    """Retourne la catégorie (mode) d'un contact du répertoire, ou None s'il n'est pas classé"""
+    infos = trouver_enregistre(contact, enregistres)
+    return infos.get("mode", "VIP") if infos else None
+
+def groupe_du_contact(contact, enregistres):
+    infos = trouver_enregistre(contact, enregistres)
+    return infos.get("groupe", "") if infos else ""
+
+GROUPES_PAR_DEFAUT = ["Famille", "Boulot", "Amis"]
+
+def demander_groupe(data):
+    """Propose de ranger les contacts dans un groupe. None = inchangé, '' = aucun groupe"""
+    groupes = data.get("groupes", GROUPES_PAR_DEFAUT)
+    if not groupes:
+        return None
+    section("🏷️ GROUPE")
+    for i, g in enumerate(groupes, 1):
+        ligne_choix(i, g)
+    saisie = input(invite(f"Groupe (1-{len(groupes)}, 0 = aucun, vide = inchangé) : ")).strip()
+    if saisie == "0":
+        return ""
+    
