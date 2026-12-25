@@ -44,3 +44,9 @@ Prérequis conseillés : `pkg install python termux-api` et l'application Termux
 4. Arrêt du son d'alerte après 8 secondes.
 5. Serveur web sur le port 8080, puis 8081 si le port est pris, avec un message.
 6. Le profil choisi s'applique tout de suite au mode sonnerie du téléphone.
+
+## Nouveautés
+
+- Résumé au démarrage : profil actuel, prochain changement du planning, minuteur en cours, plage silencieuse.
+- Plage silencieuse : de 22 h à 7 h, seul un contact Super-VIP peut faire sonner (appels et notifications).
+  Elle est activée par défaut et se règle dans le menu « Options de notifications » (choix 4).
