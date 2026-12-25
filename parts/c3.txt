@@ -1,0 +1,354 @@
+if saisie.isdigit() and 1 <= int(saisie) <= len(groupes):
+        return groupes[int(saisie) - 1]
+    return None
+
+TAILLE_PAGE = 15
+FILTRES_CATEGORIE = {
+    "super": "Super-VIP", "vip": "VIP", "normal": "Normal",
+    "silencieux": "Silencieux", "non": "non classé"
+}
+
+def analyser_selection(saisie, maximum):
+    """'3' ou '1,4,7' ou '2-5' -> liste de numéros valides, sinon None"""
+    saisie = saisie.strip()
+    if not re.fullmatch(r"[\d,\-\s]+", saisie) or not re.search(r"\d", saisie):
+        return None
+    indices = []
+    for morceau in re.split(r"[,\s]+", saisie):
+        if not morceau:
+            continue
+        if "-" in morceau:
+            parties = morceau.split("-")
+            if len(parties) != 2 or not all(x.isdigit() for x in parties):
+                return None
+            a, b = sorted((int(parties[0]), int(parties[1])))
+            plage = range(a, b + 1)
+        elif morceau.isdigit():
+            plage = [int(morceau)]
+        else:
+            return None
+        for i in plage:
+            if not 1 <= i <= maximum:
+                return None
+            if i not in indices:
+                indices.append(i)
+    return indices or None
+
+def choisir_contacts_repertoire(contacts, enregistres):
+    """Répertoire paginé avec filtres. Retourne la liste des contacts choisis, ou None"""
+    classes = [(c, categorie_du_contact(c, enregistres), groupe_du_contact(c, enregistres)) for c in contacts]
+    filtre_texte = ""
+    filtre_cat = None
+    filtre_grp = ""
+    page = 0
+    while True:
+        affiches = [
+            (c, cat, grp) for c, cat, grp in classes
+            if filtre_texte.lower() in c["name"].lower()
+            and (filtre_cat is None
+                 or (filtre_cat == "non classé" and cat is None)
+                 or cat == filtre_cat)
+            and (not filtre_grp or (grp and filtre_grp.lower() in grp.lower()))
+        ]
+        nb_pages = max(1, -(-len(affiches) // TAILLE_PAGE))
+        page = max(0, min(page, nb_pages - 1))
+        debut = page * TAILLE_PAGE
+
+        nouvel_ecran()
+        section(f"📇 RÉPERTOIRE ({len(affiches)})")
+        actifs = []
+        if filtre_texte:
+            actifs.append(f"texte « {filtre_texte} »")
+        if filtre_cat:
+            actifs.append(f"catégorie {filtre_cat}")
+        if filtre_grp:
+            actifs.append(f"groupe {filtre_grp}")
+        if actifs:
+            print(couleur("  Filtre : " + " + ".join(actifs), GRIS))
+        if not affiches:
+            print(couleur("  Aucun contact ne correspond.", GRIS))
+        for i, (c, cat, grp) in enumerate(affiches[debut:debut + TAILLE_PAGE], debut + 1):
+            etiquette = badge_mode(cat) if cat else couleur("· non classé", GRIS)
+            if grp:
+                etiquette += couleur(f" #{grp}", GRIS)
+            nom_court = c["name"][:12]
+            numero_c = couleur(f"{c.get('number', '?'):<17}", TEL)
+            print(f"{couleur(f'{i:>3}.', GRAS + CHIFFRE)} {nom_court:<12} {numero_c} {etiquette}")
+        if nb_pages > 1:
+            print(couleur(f"\n  Page {page + 1}/{nb_pages}", GRIS))
+        print(couleur("\n  Numéros : 3 │ 1,4,7 │ 2-5", GRIS))
+        print(couleur("  texte = filtrer │ /vip /super /normal", GRIS))
+        print(couleur("  /silencieux /non /@groupe /tous", GRIS))
+        print(couleur("  s = suivant │ p = précédent", GRIS))
+        print(couleur("  vide = annuler", GRIS))
+        saisie = input(invite("")).strip()
+
+        if saisie == "":
+            return None
+        if saisie.lower() == "s":
+            page += 1
+        elif saisie.lower() == "p":
+            page -= 1
+        elif saisie.startswith("/"):
+            cle = saisie[1:].lower().strip()
+            page = 0
+            if cle == "tous":
+                filtre_cat, filtre_texte, filtre_grp = None, "", ""
+            elif cle.startswith("@"):
+                filtre_grp = cle[1:].strip()
+            else:
+                trouve = [v for k, v in FILTRES_CATEGORIE.items() if cle and k.startswith(cle)]
+                if trouve:
+                    filtre_cat = trouve[0]
+                else:
+                    erreur("Filtre inconnu (essaie /vip, /super, /normal, /silencieux, /non, /tous).")
+        else:
+            indices = analyser_selection(saisie, len(affiches))
+            if indices:
+                return [affiches[i - 1][0] for i in indices]
+            filtre_texte = saisie
+            page = 0
+
+def sous_menu_contacts():
+    """Sous-menu complet pour gérer les contacts, leurs numéros et leurs modes"""
+    while True:
+        data = charger_config()
+        contacts = data.get("contacts", {})
+
+        nouvel_ecran()
+        titre("👥 GESTION DES CONTACTS & RÈGLES")
+        if not contacts:
+            print(couleur("  Aucun contact enregistré.", GRIS))
+        else:
+            for nom, infos in contacts.items():
+                print(f"  {badge_mode(infos.get('mode', 'VIP')):<22} {couleur(nom, GRAS)} {couleur('(' + infos.get('numero', '') + ')', TEL)}{couleur(' #' + infos['groupe'], GRIS) if infos.get('groupe') else ''}")
+
+        section("ACTIONS")
+        ligne_choix(1, "Ajouter / Modifier un contact")
+        ligne_choix(2, "Supprimer un contact")
+        ligne_choix(3, "Retour au menu principal")
+        print()
+
+        choix = input(invite("Choix (1-3) : ")).strip()
+
+        if choix == "1":
+            repertoire = lister_contacts_repertoire()
+            if repertoire:
+                choisis = choisir_contacts_repertoire(repertoire, contacts) or []
+            else:
+                # Repli : saisie manuelle si le répertoire est inaccessible
+                nom = input(invite("Nom du contact : ")).strip()
+                numero = input(invite("Numéro : ")).strip() if nom else ""
+                choisis = [{"name": nom, "number": numero}] if nom else []
+            if choisis:
+                if len(choisis) == 1:
+                    nom = choisis[0]["name"]
+                    numero = choisis[0].get("number", "")
+                    actuel = categorie_du_contact({"name": nom, "number": numero}, contacts)
+                    section("👤 CONTACT CHOISI")
+                    print(f"  {couleur(nom, GRAS)} {couleur('(' + numero + ')', TEL)}")
+                    print(f"  Catégorie actuelle : {badge_mode(actuel) if actuel else couleur('non classé', GRIS)}")
+                else:
+                    actuel = None
+                    section(f"👥 {len(choisis)} CONTACTS CHOISIS")
+                    for c in choisis:
+                        cat = categorie_du_contact(c, contacts)
+                        etiquette = badge_mode(cat) if cat else couleur("non classé", GRIS)
+                        print(f"  {couleur(c['name'][:14], GRAS):<26} {couleur(c.get('number', ''), TEL)}  {etiquette}")
+                modes = ["Super-VIP", "VIP", "Normal", "Silencieux"]
+                section("🎚️ CHOISIR UN MODE")
+                for i, m in enumerate(modes, 1):
+                    repere = couleur("  ◄ actuel", GRIS) if m == actuel else ""
+                    ligne_choix(i, f"{badge_mode(m)}{repere}")
+                print()
+                while True:
+                    mode = input(invite("Mode (1-4) [Défaut VIP] : ")).strip()
+                    if not mode:
+                        mode = "VIP"
+                        break
+                    if mode.isdigit() and 1 <= int(mode) <= len(modes):
+                        mode = modes[int(mode) - 1]
+                        break
+                    if mode in modes:
+                        break
+                    erreur("Choix invalide.")
+
+                groupe_choisi = demander_groupe(data)
+                if "contacts" not in data:
+                    data["contacts"] = {}
+                for c in choisis:
+                    existant = data["contacts"].get(c["name"], {})
+                    fiche = {"sonnerie_appel": "", **existant, "numero": c.get("number", ""), "mode": mode}
+                    if groupe_choisi is not None:
+                        if groupe_choisi:
+                            fiche["groupe"] = groupe_choisi
+                        else:
+                            fiche.pop("groupe", None)
+                    data["contacts"][c["name"]] = fiche
+                sauvegarder_config(data)
+                if len(choisis) == 1:
+                    info(f"{choisis[0]['name']} ➔ {badge_mode(mode)}")
+                    ok(f"Contact {choisis[0]['name']} enregistré avec succès en mode [{mode}] !")
+                else:
+                    info(f"{len(choisis)} contacts ➔ {badge_mode(mode)}")
+                    ok(f"{len(choisis)} contacts enregistrés avec succès en mode [{mode}] !")
+        elif choix == "2":
+            nom = input(invite("Nom du contact à supprimer : ")).strip()
+            if nom in contacts:
+                del data["contacts"][nom]
+                sauvegarder_config(data)
+                ok(f"Contact {nom} supprimé.")
+            else:
+                erreur("Contact introuvable.")
+        elif choix == "3":
+            break
+        else:
+            erreur("Choix invalide.")
+
+def sous_menu_notifications(regles, data):
+    """Sous-menu dédié au paramétrage précis des notifications"""
+    while True:
+        nouvel_ecran()
+        titre("🔔 GESTION DES NOTIFICATIONS")
+        ligne_choix(1, f"Inconnus silencieux (Appels)    {etat(regles.get('inconnus_silencieux', True))}")
+        ligne_choix(2, f"Notifs inconnues silencieuses   {etat(regles.get('notifications_inconnues_silencieuses', True))}")
+        ligne_choix(3, f"Couper toutes les notifications {etat(regles.get('bloquer_toutes_notifications', False))}")
+        ligne_choix(4, "Retour au menu principal")
+        print(couleur("\n  (choisis 1, 2 ou 3 pour activer / désactiver)", GRIS))
+        print(couleur("  Test : python script.py notif 0612345678", GRIS))
+        print()
+
+        choix = input(invite("Choix (1-4) : ")).strip()
+
+        if choix == "1":
+            regles["inconnus_silencieux"] = not regles.get("inconnus_silencieux", True)
+            data["regles_globales"] = regles
+            sauvegarder_config(data)
+            ok(f"Inconnus silencieux (Appels) : {regles['inconnus_silencieux']}")
+        elif choix == "2":
+            regles["notifications_inconnues_silencieuses"] = not regles.get("notifications_inconnues_silencieuses", True)
+            data["regles_globales"] = regles
+            sauvegarder_config(data)
+            ok(f"Notifications inconnues silencieuses : {regles['notifications_inconnues_silencieuses']}")
+        elif choix == "3":
+            regles["bloquer_toutes_notifications"] = not regles.get("bloquer_toutes_notifications", False)
+            data["regles_globales"] = regles
+            sauvegarder_config(data)
+            ok(f"Bloquer toutes les notifications : {regles['bloquer_toutes_notifications']}")
+        elif choix == "4":
+            break
+        else:
+            erreur("Choix invalide.")
+
+def choisir_profil(question):
+    """Affiche les 4 profils et retourne celui choisi (ou None)"""
+    for i, nom_profil in enumerate(PROFILS, 1):
+        ligne_choix(i, couleur(nom_profil, COULEURS_PROFILS[nom_profil]))
+    print()
+    saisie = input(invite(question + " (1-4, vide = annuler) : ")).strip()
+    if saisie.isdigit() and 1 <= int(saisie) <= len(PROFILS):
+        return PROFILS[int(saisie) - 1]
+    return None
+
+def sous_menu_planning():
+    """Sous-menu : bascule automatique des profils selon les jours et les horaires"""
+    while True:
+        data = charger_config()
+        planning = {**planning_par_defaut(), **data.get("planning", {})}
+
+        nouvel_ecran()
+        titre("⏰ PLANNING AUTOMATIQUE")
+        jours_txt = " ".join(JOURS[j] for j in sorted(planning["jours"])) or "aucun"
+        print(f"  État                {etat(planning['actif'])}")
+        print(f"  Jours               {couleur(jours_txt, GRAS)}")
+        print(f"  Plage horaire       {couleur(planning['debut'] + ' → ' + planning['fin'], GRAS)}")
+        pd, ph = planning["profil_dans_plage"], planning["profil_hors_plage"]
+        print(f"  Pendant la plage    {couleur(pd, COULEURS_PROFILS.get(pd, CYAN))}")
+        print(f"  Hors plage          {couleur(ph, COULEURS_PROFILS.get(ph, CYAN))}")
+
+        section("ACTIONS")
+        ligne_choix(1, "Activer / désactiver")
+        ligne_choix(2, "Choisir les jours", "ex : 1-5 (lundi à vendredi) ou 1,3,6")
+        ligne_choix(3, "Choisir la plage horaire", "ex : 09:00-18:00")
+        ligne_choix(4, "Profil pendant la plage")
+        ligne_choix(5, "Profil hors plage")
+        ligne_choix(6, "Aide : lancer le planning automatiquement")
+        ligne_choix(7, "Retour au menu principal")
+        print()
+
+        choix = input(invite("Choix (1-7) : ")).strip()
+        modifie = False
+
+        if choix == "1":
+            planning["actif"] = not planning["actif"]
+            modifie = True
+        elif choix == "2":
+            saisie = input(invite("Jours (1=Lun ... 7=Dim) : ")).strip()
+            indices = analyser_selection(saisie, 7)
+            if indices:
+                planning["jours"] = sorted(i - 1 for i in indices)
+                modifie = True
+            else:
+                erreur("Jours invalides (exemples : 1-5 ou 1,3,6).")
+        elif choix == "3":
+            saisie = input(invite("Plage (ex : 09:00-18:00) : ")).strip()
+            m = re.fullmatch(r"(\d{1,2}):(\d{2})\s*[-–>→]+\s*(\d{1,2}):(\d{2})", saisie)
+            if m and int(m.group(1)) < 24 and int(m.group(3)) < 24 and int(m.group(2)) < 60 and int(m.group(4)) < 60:
+                planning["debut"] = f"{int(m.group(1)):02d}:{m.group(2)}"
+                planning["fin"] = f"{int(m.group(3)):02d}:{m.group(4)}"
+                modifie = True
+            else:
+                erreur("Format invalide (exemple : 09:00-18:00).")
+        elif choix == "4":
+            nouveau = choisir_profil("Profil pendant la plage")
+            if nouveau:
+                planning["profil_dans_plage"] = nouveau
+                modifie = True
+        elif choix == "5":
+            nouveau = choisir_profil("Profil hors plage")
+            if nouveau:
+                planning["profil_hors_plage"] = nouveau
+                modifie = True
+        elif choix == "6":
+            chemin = os.path.abspath(__file__)
+            section("AIDE : EXÉCUTION AUTOMATIQUE")
+            print("  Pour que le planning tourne même menu fermé :")
+            print(f"  {couleur('1.', GRAS + CHIFFRE)} pkg install cronie termux-services")
+            print(f"  {couleur('2.', GRAS + CHIFFRE)} sv-enable crond")
+            print(f"  {couleur('3.', GRAS + CHIFFRE)} crontab -e  puis ajoute cette ligne :")
+            print(couleur(f"     */5 * * * * python {chemin} planning", GRAS))
+            print(couleur("  Désactive aussi l'optimisation batterie pour Termux.", GRIS))
+            input(invite("Entrée pour revenir "))
+        elif choix == "7":
+            break
+        else:
+            erreur("Choix invalide.")
+
+        if modifie:
+            data["planning"] = planning
+            data["planning_etat"] = None  # force une nouvelle application du planning
+            sauvegarder_config(data)
+            ok("Planning mis à jour.")
+            appliquer_planning(verbeux=True)
+
+# --- MENUS : OUTILS & EXTRAS ---
+ICONES_DECISION = {"sonne": "🔔", "silence": "🔕", "vibre": "📳"}
+
+def demander_nombre(question, mini, maxi):
+    saisie = input(invite(question)).strip()
+    if saisie.isdigit() and mini <= int(saisie) <= maxi:
+        return int(saisie)
+    return None
+
+def sous_menu_minuteur():
+    """Minuteur : profil temporaire puis retour automatique au profil précédent"""
+    durees = {"1": 30, "2": 60, "3": 120, "4": 240}
+    while True:
+        data = charger_config()
+        profil_minuteur = data.get("minuteur_profil", "Ne Pas Déranger")
+        nouvel_ecran()
+        titre("⏳ MINUTEUR")
+        minut = minuteur_actif(data)
+        if minut:
+            fin = datetime.fromisoformat(minut["fin"])
+            print(f"  En cours : {couleur(min
